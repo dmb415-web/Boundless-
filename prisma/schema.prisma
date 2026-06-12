@@ -1,0 +1,990 @@
+// =============================================================================
+// Boundless Supply — Complete Database Schema
+// Boundless Co. | B2B Group Purchasing Platform
+// =============================================================================
+//
+// Platform overview:
+//   Aggregates purchasing demand across independent small businesses, uses an
+//   agentic AI to find the lowest prices from suppliers, and autonomously
+//   executes or escalates purchases on behalf of those businesses.
+//
+// Multi-vertical design: industry_vertical fields and BusinessCategory.vertical
+//   allow future Boundless [Vertical] expansions without structural changes.
+//
+// Core invariants enforced here (see application-layer notes where DB cannot):
+//   1. No individual user accounts — Business is the sole account type.
+//   2. No direct messaging or social features.
+//   3. Project.business_id and OrderLineItem.business_id are INTERNAL ONLY.
+//   4. Alert.originated_by_business_id is isolated in AlertOriginAudit (RLS).
+//   5. Project state transitions are forward-only: created→matched→ordering→closed.
+//
+// Prerequisites:
+//   - PostgreSQL 15+ with PostGIS extension for geo_coordinates.
+//   - Run: CREATE EXTENSION IF NOT EXISTS postgis;
+//   - Run: CREATE EXTENSION IF NOT EXISTS pgcrypto; (for gen_random_uuid)
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================================
+// ENUMS
+// =============================================================================
+
+/// Subscription account standing — mirrors Stripe subscription states.
+enum SubscriptionStatus {
+  active
+  past_due
+  cancelled
+  paused
+}
+
+/// Project lifecycle. Transitions are forward-only; no reversals permitted.
+/// created → matched → ordering → closed
+enum ProjectStatus {
+  /// Business has submitted a demand signal; not yet in a cohort.
+  created
+  /// Project has been assigned to a cohort.
+  matched
+  /// A supplier quote was accepted; order placement is in progress.
+  ordering
+  /// Order fulfilled, cancelled, or project expired. Terminal state.
+  closed
+}
+
+/// Recurrence cadence for persistent (Tier 1+) projects.
+/// Required when Project.is_persistent = true.
+enum RecurrenceSchedule {
+  weekly
+  biweekly
+  monthly
+  quarterly
+}
+
+/// Cohort lifecycle — tracks the group-purchasing aggregation cycle.
+enum CohortStatus {
+  /// Accepting new project members; window is open.
+  forming
+  /// RFQ has been broadcast to suppliers.
+  rfq_sent
+  /// At least one supplier has responded with a quote.
+  quote_received
+  /// A quote was accepted; order placement is in progress.
+  ordering
+  /// Cohort cycle complete. Terminal state.
+  closed
+}
+
+/// RFQ (Request for Quotation) lifecycle.
+enum RFQStatus {
+  draft
+  sent
+  quote_received
+  accepted
+  rejected
+  expired
+}
+
+/// Per-supplier response status within an RFQ broadcast.
+enum RFQResponseStatus {
+  pending
+  quoted
+  declined
+  no_response
+}
+
+/// Anonymous alert categories. No alert carries a sender identity.
+enum AlertType {
+  deal_found
+  surplus_available
+  co_buy_request
+  price_warning
+}
+
+/// Structured actions a business can take on a received alert.
+/// No free-form responses — all interactions are structured.
+enum AlertResponse {
+  opt_in
+  claim
+  dismiss
+  no_response
+}
+
+/// Discrete actions the AI agent can take — every action must be logged in AgentActionLog.
+enum AgentActionType {
+  price_scan
+  supplier_query
+  cohort_match
+  rfq_draft
+  rfq_send
+  quote_evaluation
+  auto_purchase_decision
+  escalation_triggered
+  auto_purchase_executed
+  replenishment_signal
+}
+
+/// Agent output decision after evaluating quotes against business thresholds.
+enum AgentDecision {
+  auto_purchase
+  escalate_human
+  escalate_negotiation_agent
+  no_action
+}
+
+/// Destination for an AI agent escalation.
+enum EscalationType {
+  human_review
+  negotiation_agent
+}
+
+/// Outcome of a completed escalation.
+enum EscalationResolution {
+  approved
+  rejected
+  modified
+  timed_out
+}
+
+/// Order fulfillment lifecycle.
+enum OrderStatus {
+  pending_payment
+  payment_confirmed
+  fulfillment_in_progress
+  shipped
+  delivered
+  cancelled
+  refunded
+}
+
+/// Source of a price intelligence observation.
+enum PriceSourceType {
+  supplier_api
+  rfq_response
+  user_reported
+  scrape
+}
+
+/// Subscription billing frequency.
+enum BillingCycle {
+  monthly
+  annual
+}
+
+// =============================================================================
+// MODELS
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// BusinessCategory
+// -----------------------------------------------------------------------------
+
+/// Controlled vocabulary of business types used for cohort matching and vertical clustering.
+/// Self-referential hierarchy supports sub-categories (e.g., "Dental Practice" →
+/// "Dental Practice – Orthodontist"). Industry-agnostic at launch; verticals
+/// added as data reveals clustering.
+model BusinessCategory {
+  id                 String  @id @default(uuid()) @db.Uuid
+  /// Display name — must be unique (e.g., "Bakery", "Auto Repair", "Hair Salon").
+  name               String  @unique @db.VarChar(255)
+  /// Populated once vertical clustering is confirmed (e.g., "dental", "restaurant").
+  /// Null for uncategorized categories.
+  vertical           String?
+  parent_category_id String? @db.Uuid
+  is_active          Boolean @default(true)
+
+  parent   BusinessCategory?  @relation("CategoryHierarchy", fields: [parent_category_id], references: [id], onDelete: SetNull)
+  children BusinessCategory[] @relation("CategoryHierarchy")
+  businesses Business[]
+
+  @@map("business_categories")
+}
+
+// -----------------------------------------------------------------------------
+// Business
+// -----------------------------------------------------------------------------
+
+/// The sole account type on the platform. No individual user accounts exist.
+///
+/// SECURITY NOTES:
+///   - address: ENCRYPTED AT REST. Used only for order fulfillment; never
+///     returned in any external query or API response.
+///   - geo_coordinates: INTERNAL ONLY. Stored as PostGIS geometry for proximity-
+///     based alert routing. Must never be returned to other businesses or
+///     included in any outbound data (alerts, RFQs, supplier manifests).
+///
+/// Subscription tier rules (application-layer enforcement required):
+///   - Tier 0 (Free): max 3 active projects simultaneously. Fourth project
+///     creation must be blocked. Projects have expires_at set.
+///   - Tier 1: 1 persistent project allowed; is_persistent=true; expires_at=null.
+///   - Tier 2: 3 persistent projects allowed.
+///   - Tier 3 (All-Star): unlimited persistent projects.
+///   - Downgrade from Tier 2→1: projects 2 and 3 must be paused (not deleted).
+model Business {
+  id                      String             @id @default(uuid()) @db.Uuid
+  business_name           String             @db.VarChar(120)
+  business_category_id    String?            @db.Uuid
+  /// Populated once vertical clustering is detected for this business.
+  /// Null until assigned by platform logic (e.g., "dental", "restaurant", "salon").
+  industry_vertical       String?
+  /// Standardized metro area name (e.g., "Chicago, IL"). Used for cohort matching
+  /// and alert routing.
+  metro_area              String
+  /// INTERNAL ONLY — PostGIS Point geometry (SRID 4326) for proximity routing.
+  /// Requires: CREATE EXTENSION IF NOT EXISTS postgis;
+  /// Must NEVER be returned in any external query or API response.
+  geo_coordinates         Unsupported("geometry(Point,4326)")?
+  /// ENCRYPTED AT REST — full street address for order fulfillment only.
+  /// Must NEVER be shared with other businesses or suppliers.
+  address                 String
+  /// Denormalized live tier for fast feature-gate lookups (0–3).
+  /// Subscription table holds full history; this field holds current state.
+  subscription_tier       Int                @default(0)
+  subscription_status     SubscriptionStatus @default(active)
+  subscription_started_at DateTime
+  subscription_renewed_at DateTime?
+  /// Null for active auto-renew subscriptions; set when subscription lapses.
+  subscription_expires_at DateTime?
+  stripe_customer_id      String?
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+  /// Soft-delete flag. False = deactivated; excluded from all matching and alert routing.
+  is_active  Boolean  @default(true)
+
+  business_category BusinessCategory? @relation(fields: [business_category_id], references: [id], onDelete: SetNull)
+
+  projects         Project[]
+  alert_deliveries AlertDelivery[]
+  order_line_items OrderLineItem[]
+  subscriptions    Subscription[]
+  alert_origins    AlertOriginAudit[]
+
+  /// Prevents duplicate registrations of the same business in the same market.
+  @@unique([business_name, metro_area])
+  @@index([metro_area])
+  @@index([subscription_tier])
+  @@index([business_category_id])
+  @@index([is_active])
+  @@map("businesses")
+}
+
+// -----------------------------------------------------------------------------
+// EquivalentProductGroup
+// -----------------------------------------------------------------------------
+
+/// Groups branded and generic equivalents of the same functional product.
+/// Enables the AI agent to suggest substitutions during price discovery.
+/// Example: "Nitrile Exam Gloves – Medium" groups Brand A and generic versions.
+model EquivalentProductGroup {
+  id          String   @id @default(uuid()) @db.Uuid
+  group_name  String
+  description String?
+  created_at  DateTime @default(now())
+
+  products Product[]
+
+  @@map("equivalent_product_groups")
+}
+
+// -----------------------------------------------------------------------------
+// Product
+// -----------------------------------------------------------------------------
+
+/// Normalized, supplier-agnostic SKU catalog. The same product can be offered
+/// by multiple suppliers at different prices (see SupplierProductListing).
+/// Products are matched across cohorts by product_id (exact) or via
+/// EquivalentProductGroup (substitution-eligible).
+model Product {
+  id                          String  @id @default(uuid()) @db.Uuid
+  name                        String
+  description                 String?
+  /// Broad product category for alert routing and cohort matching
+  /// (e.g., "Office Supplies", "Food Ingredients", "Dental Consumables").
+  category                    String
+  unit_of_measure             String
+  brand                       String?
+  manufacturer_part_number    String?
+  /// True if suitable for autonomous purchasing without negotiation workflow.
+  is_commoditized             Boolean @default(false)
+  /// True if industry norms require a negotiation workflow rather than spot purchase.
+  requires_negotiation        Boolean @default(false)
+  equivalent_product_group_id String? @db.Uuid
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  equivalent_product_group EquivalentProductGroup? @relation(fields: [equivalent_product_group_id], references: [id], onDelete: SetNull)
+
+  supplier_listings  SupplierProductListing[]
+  projects           Project[]
+  cohorts            Cohort[]
+  rfqs               RFQ[]
+  alerts             Alert[]
+  order_line_items   OrderLineItem[]
+  price_snapshots    PriceIntelligenceSnapshot[]
+
+  @@map("products")
+}
+
+// -----------------------------------------------------------------------------
+// Supplier
+// -----------------------------------------------------------------------------
+
+/// A vendor, distributor, or manufacturer registered on the platform to receive
+/// RFQs and fulfill orders. Suppliers never see participating business identities.
+///
+/// SECURITY NOTE:
+///   api_credentials_ref is a REFERENCE KEY to encrypted secrets in an external
+///   secrets manager (e.g., AWS Secrets Manager, HashiCorp Vault). The actual
+///   credentials must never be stored in this table.
+model Supplier {
+  id                   String   @id @default(uuid()) @db.Uuid
+  company_name         String
+  contact_email        String
+  contact_phone        String?
+  /// Metro areas this supplier services — used for RFQ routing.
+  coverage_metro_areas String[]
+  /// Product categories this supplier carries — used for RFQ routing.
+  product_categories   String[]
+  /// True if supplier carries multiple brands; false if proprietary/single-brand.
+  is_vendor_agnostic   Boolean  @default(false)
+  /// True if the platform can query this supplier's pricing programmatically.
+  has_api_integration  Boolean  @default(false)
+  api_endpoint         String?
+  /// Reference key to secrets manager entry — NOT the credentials themselves.
+  api_credentials_ref  String?
+  /// Percentage of fulfilled order value the supplier pays the platform.
+  commission_rate      Decimal  @db.Decimal(5, 4)
+  is_active            Boolean  @default(true)
+  created_at           DateTime @default(now())
+  updated_at           DateTime @updatedAt
+
+  product_listings SupplierProductListing[]
+  rfq_targets      RFQSupplierTarget[]
+  quotes           SupplierQuote[]
+  orders           Order[]
+  price_snapshots  PriceIntelligenceSnapshot[]
+
+  @@map("suppliers")
+}
+
+// -----------------------------------------------------------------------------
+// SupplierProductListing
+// -----------------------------------------------------------------------------
+
+/// Junction between Supplier and Product — a supplier's catalog entry for a
+/// specific product, including baseline pricing and fulfillment attributes.
+/// Volume-based price breaks are stored in VolumePriceTier.
+model SupplierProductListing {
+  id                    String   @id @default(uuid()) @db.Uuid
+  supplier_id           String   @db.Uuid
+  product_id            String   @db.Uuid
+  /// Supplier's internal SKU code for this product.
+  supplier_sku          String
+  base_price            Decimal  @db.Decimal(12, 4)
+  currency              String   @default("USD") @db.VarChar(3)
+  minimum_order_quantity Int
+  lead_time_days        Int
+  last_price_updated_at DateTime
+  is_active             Boolean  @default(true)
+
+  supplier     Supplier          @relation(fields: [supplier_id], references: [id], onDelete: Restrict)
+  product      Product           @relation(fields: [product_id], references: [id], onDelete: Restrict)
+  volume_tiers VolumePriceTier[]
+
+  /// One listing per supplier-product pair.
+  @@unique([supplier_id, product_id])
+  @@map("supplier_product_listings")
+}
+
+// -----------------------------------------------------------------------------
+// VolumePriceTier
+// -----------------------------------------------------------------------------
+
+/// Volume-based price breaks for a given supplier-product listing.
+/// Example: 1–10 units at $5.00, 11–50 at $4.25, 51+ at $3.80.
+///
+/// APPLICATION-LAYER CONSTRAINT (cannot be enforced purely in DB):
+///   For a given supplier_product_listing_id, tiers must be:
+///   (a) non-overlapping — no two tiers share a quantity range, and
+///   (b) collectively exhaustive starting from min_quantity = 1 to infinity
+///       (the top tier must have max_quantity = null).
+model VolumePriceTier {
+  id                          String  @id @default(uuid()) @db.Uuid
+  supplier_product_listing_id String  @db.Uuid
+  /// Lower bound of this quantity tier, inclusive (minimum: 1).
+  min_quantity                Int
+  /// Upper bound of this quantity tier, inclusive. Null = no upper bound (open-ended top tier).
+  max_quantity                Int?
+  price_per_unit              Decimal @db.Decimal(12, 4)
+  currency                    String  @default("USD") @db.VarChar(3)
+
+  supplier_product_listing SupplierProductListing @relation(fields: [supplier_product_listing_id], references: [id], onDelete: Cascade)
+
+  @@map("volume_price_tiers")
+}
+
+// -----------------------------------------------------------------------------
+// Project
+// -----------------------------------------------------------------------------
+
+/// The core demand unit. Represents a single business's intent to purchase a
+/// specific product within a time window. Projects get matched into Cohorts
+/// for aggregated purchasing.
+///
+/// CRITICAL SECURITY:
+///   business_id links this project to its owning business INTERNALLY ONLY.
+///   When a project is broadcast (via cohort → RFQ), no business identity
+///   is ever included. The project appears in RFQ only as an anonymous
+///   quantity contribution.
+///
+/// State machine (forward-only — backward transitions are NOT permitted):
+///   created  → matched  : triggered when a cohort is formed or project joins one
+///   matched  → ordering : triggered when an RFQ quote is accepted
+///   ordering → closed   : triggered when order is fulfilled or cancelled
+///   A closed project cannot be reopened. Create a new project instead.
+///
+/// Tier constraints (application-layer enforcement):
+///   Free (tier 0):   is_persistent=false, expires_at required, max 3 active.
+///   Tier 1+:         is_persistent=true, expires_at=null, recurrence_schedule required.
+///   Tier downgrade:  excess persistent projects are paused (status held, not deleted).
+model Project {
+  id                      String              @id @default(uuid()) @db.Uuid
+  /// INTERNAL ONLY — never exposed in RFQs, alerts, supplier manifests, or cohort data.
+  business_id             String              @db.Uuid
+  product_id              String              @db.Uuid
+  quantity_needed         Int
+  unit_of_measure         String
+  /// Business's target ceiling price. AI auto-purchases at or below this price.
+  target_price_per_unit   Decimal?            @db.Decimal(12, 4)
+  /// True if business authorizes AI to purchase autonomously at or below threshold.
+  auto_purchase_enabled   Boolean             @default(false)
+  /// Required when auto_purchase_enabled = true (application-layer validation).
+  /// Maximum price per unit at which autonomous purchase is authorized.
+  auto_purchase_threshold Decimal?            @db.Decimal(12, 4)
+  status                  ProjectStatus       @default(created)
+  /// True for Tier 1+ projects that recur on a schedule.
+  is_persistent           Boolean             @default(false)
+  /// Required when is_persistent = true (application-layer validation).
+  recurrence_schedule     RecurrenceSchedule?
+  /// When this persistent project will next auto-generate a demand signal.
+  next_signal_at          DateTime?
+  /// Null for persistent projects. Required for Free tier one-time projects.
+  expires_at              DateTime?
+  /// Populated when this project is matched into a cohort.
+  cohort_id               String?             @db.Uuid
+  /// Internal notes from the business. Never shared with suppliers or other businesses.
+  notes                   String?
+  created_at              DateTime            @default(now())
+  updated_at              DateTime            @updatedAt
+  closed_at               DateTime?
+
+  business Business @relation(fields: [business_id], references: [id], onDelete: Restrict)
+  product  Product  @relation(fields: [product_id], references: [id], onDelete: Restrict)
+  cohort   Cohort?  @relation(fields: [cohort_id], references: [id], onDelete: SetNull)
+
+  cohort_memberships CohortMembership[]
+  agent_action_logs  AgentActionLog[]
+  escalation_events  EscalationEvent[]
+  order_line_items   OrderLineItem[]
+
+  @@index([business_id])
+  @@index([status])
+  @@index([product_id])
+  @@index([cohort_id])
+  @@index([expires_at])
+  @@map("projects")
+}
+
+// -----------------------------------------------------------------------------
+// Cohort
+// -----------------------------------------------------------------------------
+
+/// A dynamic group of Projects from different businesses with compatible demand
+/// (same or equivalent product, overlapping time window, same metro area).
+/// The cohort is the unit of aggregation broadcast to suppliers.
+///
+/// Suppliers see only: aggregate quantity, product spec, metro area, delivery window.
+/// Suppliers NEVER see the list of participating businesses.
+model Cohort {
+  id               String      @id @default(uuid()) @db.Uuid
+  product_id       String      @db.Uuid
+  metro_area       String
+  /// Running sum of all member project quantities. Recalculated as projects join or leave.
+  total_quantity   Int
+  status           CohortStatus @default(forming)
+  window_opens_at  DateTime
+  /// Deadline after which no new projects can join this cohort.
+  window_closes_at DateTime
+  rfq_sent_at      DateTime?
+  created_at       DateTime    @default(now())
+  updated_at       DateTime    @updatedAt
+
+  product Product @relation(fields: [product_id], references: [id], onDelete: Restrict)
+
+  memberships CohortMembership[]
+  projects    Project[]
+  rfqs        RFQ[]
+  orders      Order[]
+  agent_logs  AgentActionLog[]
+
+  @@index([product_id])
+  @@index([metro_area])
+  @@index([status])
+  @@index([window_closes_at])
+  @@map("cohorts")
+}
+
+// -----------------------------------------------------------------------------
+// CohortMembership
+// -----------------------------------------------------------------------------
+
+/// Junction table linking Projects to Cohorts.
+///
+/// APPLICATION-LAYER CONSTRAINT:
+///   A given project_id can appear in only one CohortMembership where the
+///   associated cohort status is NOT 'closed'. This partial uniqueness cannot
+///   be expressed as a standard DB UNIQUE constraint; enforce via a PostgreSQL
+///   partial index or trigger:
+///
+///   CREATE UNIQUE INDEX cohort_membership_active_project_unique
+///     ON cohort_memberships (project_id)
+///     WHERE cohort_id IN (
+///       SELECT id FROM cohorts WHERE status != 'closed'
+///     );
+model CohortMembership {
+  id                    String   @id @default(uuid()) @db.Uuid
+  cohort_id             String   @db.Uuid
+  project_id            String   @db.Uuid
+  /// This project's quantity contribution to the cohort's total_quantity.
+  quantity_contribution Int
+  joined_at             DateTime @default(now())
+
+  cohort  Cohort  @relation(fields: [cohort_id], references: [id], onDelete: Cascade)
+  project Project @relation(fields: [project_id], references: [id], onDelete: Restrict)
+
+  @@map("cohort_memberships")
+}
+
+// -----------------------------------------------------------------------------
+// RFQ (Request for Quotation)
+// -----------------------------------------------------------------------------
+
+/// An outbound request sent from a Cohort to one or more Suppliers.
+/// Contains AGGREGATED demand only — no business identities are ever included.
+/// One RFQ per cohort cycle; multiple suppliers targeted via RFQSupplierTarget.
+model RFQ {
+  id                    String    @id @default(uuid()) @db.Uuid
+  cohort_id             String    @db.Uuid
+  product_id            String    @db.Uuid
+  /// Total quantity across all cohort members — suppliers see only this aggregate.
+  aggregate_quantity    Int
+  unit_of_measure       String
+  delivery_metro_area   String
+  requested_delivery_by DateTime? @db.Date
+  status                RFQStatus @default(draft)
+  sent_at               DateTime?
+  /// RFQ expires if no quote is received within this window.
+  expires_at            DateTime
+  created_at            DateTime  @default(now())
+
+  cohort           Cohort              @relation(fields: [cohort_id], references: [id], onDelete: Restrict)
+  product          Product             @relation(fields: [product_id], references: [id], onDelete: Restrict)
+  supplier_targets RFQSupplierTarget[]
+  quotes           SupplierQuote[]
+  agent_logs       AgentActionLog[]
+
+  @@index([cohort_id])
+  @@index([status])
+  @@index([expires_at])
+  @@map("rfqs")
+}
+
+// -----------------------------------------------------------------------------
+// RFQSupplierTarget
+// -----------------------------------------------------------------------------
+
+/// Records each supplier an RFQ was sent to and their response status.
+/// One RFQ can be broadcast to multiple suppliers simultaneously.
+model RFQSupplierTarget {
+  id              String            @id @default(uuid()) @db.Uuid
+  rfq_id          String            @db.Uuid
+  supplier_id     String            @db.Uuid
+  sent_at         DateTime
+  response_status RFQResponseStatus @default(pending)
+  responded_at    DateTime?
+
+  rfq      RFQ      @relation(fields: [rfq_id], references: [id], onDelete: Cascade)
+  supplier Supplier @relation(fields: [supplier_id], references: [id], onDelete: Restrict)
+
+  @@map("rfq_supplier_targets")
+}
+
+// -----------------------------------------------------------------------------
+// SupplierQuote
+// -----------------------------------------------------------------------------
+
+/// A price quote returned by a Supplier in response to an RFQ.
+/// A supplier may quote less than the full requested quantity (quantity_offered).
+model SupplierQuote {
+  id               String   @id @default(uuid()) @db.Uuid
+  rfq_id           String   @db.Uuid
+  supplier_id      String   @db.Uuid
+  price_per_unit   Decimal  @db.Decimal(12, 4)
+  total_price      Decimal  @db.Decimal(14, 4)
+  currency         String   @default("USD") @db.VarChar(3)
+  /// Supplier may offer less than the full requested quantity.
+  quantity_offered Int
+  lead_time_days   Int
+  /// Quote is invalid after this timestamp.
+  valid_until      DateTime
+  notes            String?
+  received_at      DateTime @default(now())
+
+  rfq      RFQ      @relation(fields: [rfq_id], references: [id], onDelete: Restrict)
+  supplier Supplier @relation(fields: [supplier_id], references: [id], onDelete: Restrict)
+  orders   Order[]
+
+  @@index([rfq_id])
+  @@index([supplier_id])
+  @@index([valid_until])
+  @@map("supplier_quotes")
+}
+
+// -----------------------------------------------------------------------------
+// AgentActionLog
+// -----------------------------------------------------------------------------
+
+/// Complete, immutable audit trail of every action taken by the AI agent.
+/// Logging is NOT optional — every agent decision must produce a record here.
+///
+/// SECURITY: This is an INTERNAL AUDIT TABLE. It must never be exposed to
+/// businesses or suppliers via any API endpoint or query result.
+///
+/// project_id, cohort_id, and rfq_id are nullable because some agent actions
+/// operate at different scope levels. At least one must be non-null.
+/// On entity deletion, these FKs are set to null to preserve the audit record.
+model AgentActionLog {
+  id String @id @default(uuid()) @db.Uuid
+
+  project_id String? @db.Uuid
+  cohort_id  String? @db.Uuid
+  rfq_id     String? @db.Uuid
+
+  action_type AgentActionType
+
+  /// Full snapshot of data the agent acted on.
+  input_data Json
+  /// Full snapshot of the agent's output / result.
+  output_data Json
+
+  /// Agent confidence in this decision (0.000–1.000).
+  confidence_score Decimal?       @db.Decimal(4, 3)
+  decision         AgentDecision?
+  decision_reason  String
+
+  /// The auto_purchase_threshold that was compared against price_found.
+  threshold_applied Decimal? @db.Decimal(12, 4)
+  /// The best price found at the time of this decision.
+  price_found       Decimal? @db.Decimal(12, 4)
+
+  created_at DateTime @default(now())
+
+  project Project? @relation(fields: [project_id], references: [id], onDelete: SetNull)
+  cohort  Cohort?  @relation(fields: [cohort_id], references: [id], onDelete: SetNull)
+  rfq     RFQ?     @relation(fields: [rfq_id], references: [id], onDelete: SetNull)
+
+  escalation_events EscalationEvent[]
+
+  @@index([project_id])
+  @@index([cohort_id])
+  @@index([action_type])
+  @@index([created_at])
+  @@map("agent_action_logs")
+}
+
+// -----------------------------------------------------------------------------
+// EscalationEvent
+// -----------------------------------------------------------------------------
+
+/// Records when the AI agent escalates a decision to a human reviewer or a
+/// negotiation agent. Linked to the AgentActionLog entry that triggered it.
+model EscalationEvent {
+  id                  String                @id @default(uuid()) @db.Uuid
+  agent_action_log_id String                @db.Uuid
+  project_id          String                @db.Uuid
+  escalation_type     EscalationType
+  escalation_reason   String
+  notified_at         DateTime
+  resolved_at         DateTime?
+  resolution          EscalationResolution?
+  resolution_notes    String?
+
+  agent_action_log AgentActionLog @relation(fields: [agent_action_log_id], references: [id], onDelete: Restrict)
+  project          Project        @relation(fields: [project_id], references: [id], onDelete: Restrict)
+
+  @@map("escalation_events")
+}
+
+// -----------------------------------------------------------------------------
+// Order
+// -----------------------------------------------------------------------------
+
+/// A confirmed purchase created when a SupplierQuote is accepted and payment
+/// is authorized. Per-business breakdown is in OrderLineItem.
+///
+/// Mapped to "orders" table to avoid collision with SQL reserved keyword ORDER.
+model Order {
+  id                      String      @id @default(uuid()) @db.Uuid
+  cohort_id               String      @db.Uuid
+  supplier_id             String      @db.Uuid
+  supplier_quote_id       String      @db.Uuid
+  total_quantity          Int
+  total_price             Decimal     @db.Decimal(14, 4)
+  currency                String      @default("USD") @db.VarChar(3)
+  /// Platform's transaction fee on this order.
+  platform_transaction_fee Decimal    @db.Decimal(14, 4)
+  /// Commission owed by the supplier to the platform.
+  supplier_commission     Decimal     @db.Decimal(14, 4)
+  status                  OrderStatus @default(pending_payment)
+  placed_at               DateTime    @default(now())
+  expected_delivery_at    DateTime?   @db.Date
+  delivered_at            DateTime?
+  cancelled_at            DateTime?
+  cancellation_reason     String?
+
+  cohort         Cohort        @relation(fields: [cohort_id], references: [id], onDelete: Restrict)
+  supplier       Supplier      @relation(fields: [supplier_id], references: [id], onDelete: Restrict)
+  supplier_quote SupplierQuote @relation(fields: [supplier_quote_id], references: [id], onDelete: Restrict)
+
+  line_items OrderLineItem[]
+
+  @@map("orders")
+}
+
+// -----------------------------------------------------------------------------
+// OrderLineItem
+// -----------------------------------------------------------------------------
+
+/// Per-business breakdown of an Order. Each business in the cohort receives its
+/// own line item with its individual quantity and personalized price tier.
+///
+/// SECURITY:
+///   business_id is INTERNAL ONLY. Suppliers receive fulfillment manifests
+///   containing delivery_address only — never business names or IDs.
+///   delivery_address is a point-in-time snapshot of Business.address captured
+///   at order placement for immutability (Business.address may change later).
+model OrderLineItem {
+  id              String  @id @default(uuid()) @db.Uuid
+  order_id        String  @db.Uuid
+  project_id      String  @db.Uuid
+  /// INTERNAL ONLY — excluded from all supplier-facing fulfillment data.
+  business_id     String  @db.Uuid
+  product_id      String  @db.Uuid
+  quantity        Int
+  /// Personalized price for this business based on its quantity tier.
+  price_per_unit  Decimal @db.Decimal(12, 4)
+  subtotal        Decimal @db.Decimal(14, 4)
+  /// Immutable snapshot of Business.address at time of order placement.
+  delivery_address String
+
+  order    Order    @relation(fields: [order_id], references: [id], onDelete: Cascade)
+  project  Project  @relation(fields: [project_id], references: [id], onDelete: Restrict)
+  business Business @relation(fields: [business_id], references: [id], onDelete: Restrict)
+  product  Product  @relation(fields: [product_id], references: [id], onDelete: Restrict)
+
+  @@map("order_line_items")
+}
+
+// -----------------------------------------------------------------------------
+// Alert
+// -----------------------------------------------------------------------------
+
+/// Anonymous broadcast notification pushed to businesses matching relevance criteria.
+/// Alerts carry ZERO business identity. Receivers see only: alert_type, product_category,
+/// metro_area (approximate), price_data, and an action button.
+///
+/// DB CONSTRAINT (must be added in migration):
+///   ALTER TABLE alerts ADD CONSTRAINT alerts_is_anonymous_true
+///     CHECK (is_anonymous = TRUE);
+///
+/// The originating business ID is stored ONLY in AlertOriginAudit (separate
+/// restricted-access table) for fraud/abuse detection by platform administrators.
+///
+/// No alert must carry a sender identity — enforced structurally: originated_by_business_id
+/// is absent from this model entirely.
+model Alert {
+  id               String    @id @default(uuid()) @db.Uuid
+  alert_type       AlertType
+  /// Product linked to this alert (nullable for category-only alerts).
+  product_id       String?   @db.Uuid
+  /// Broadcast target filter: product category.
+  product_category String
+  /// Broadcast target filter: metro area.
+  metro_area       String
+  /// Price data relevant to the alert. Must not include any field that identifies
+  /// the originating business. Example: {"price": 0.38, "unit": "lb", "supplier_type": "regional_distributor"}
+  price_data       Json
+  /// Minimum subscription tier to receive this alert (0 = all tiers).
+  min_tier_required Int      @default(0)
+  /// Always true — enforced by DB CHECK constraint (see migration note above).
+  is_anonymous     Boolean   @default(true)
+  /// How many hours this alert remains active after creation.
+  ttl_hours        Int
+  /// Computed: created_at + ttl_hours. Set at insert time.
+  expires_at       DateTime
+  is_active        Boolean   @default(true)
+  created_at       DateTime  @default(now())
+
+  product Product? @relation(fields: [product_id], references: [id], onDelete: SetNull)
+
+  deliveries         AlertDelivery[]
+  engagement_summary AlertEngagementSummary?
+  origin_audit       AlertOriginAudit?
+
+  @@index([metro_area])
+  @@index([product_category])
+  @@index([alert_type])
+  @@index([is_active])
+  @@index([expires_at])
+  @@index([min_tier_required])
+  @@map("alerts")
+}
+
+// -----------------------------------------------------------------------------
+// AlertOriginAudit
+// -----------------------------------------------------------------------------
+
+/// RESTRICTED ACCESS TABLE — stores originated_by_business_id for fraud and
+/// abuse detection by platform administrators ONLY.
+///
+/// This table must NEVER appear in any query result exposed to businesses or
+/// suppliers. Implement PostgreSQL Row-Level Security (RLS):
+///
+///   ALTER TABLE alert_origin_audits ENABLE ROW LEVEL SECURITY;
+///   CREATE POLICY admin_only ON alert_origin_audits
+///     USING (current_setting('app.role') = 'platform_admin');
+///
+/// One record per alert (enforced via @unique on alert_id).
+model AlertOriginAudit {
+  id                        String   @id @default(uuid()) @db.Uuid
+  alert_id                  String   @unique @db.Uuid
+  originated_by_business_id String   @db.Uuid
+  created_at                DateTime @default(now())
+
+  alert    Alert    @relation(fields: [alert_id], references: [id], onDelete: Cascade)
+  business Business @relation(fields: [originated_by_business_id], references: [id], onDelete: Restrict)
+
+  @@map("alert_origin_audits")
+}
+
+// -----------------------------------------------------------------------------
+// AlertDelivery
+// -----------------------------------------------------------------------------
+
+/// Tracks which businesses received which alerts. Used for relevance filtering
+/// and platform analytics. NEVER exposed to businesses — businesses cannot see
+/// who else received an alert.
+///
+/// Unique per (alert_id, business_id): one delivery record per business per alert.
+model AlertDelivery {
+  id           String         @id @default(uuid()) @db.Uuid
+  alert_id     String         @db.Uuid
+  business_id  String         @db.Uuid
+  delivered_at DateTime       @default(now())
+  response     AlertResponse?
+  responded_at DateTime?
+
+  alert    Alert    @relation(fields: [alert_id], references: [id], onDelete: Cascade)
+  business Business @relation(fields: [business_id], references: [id], onDelete: Restrict)
+
+  @@unique([alert_id, business_id])
+  @@index([business_id])
+  @@map("alert_deliveries")
+}
+
+// -----------------------------------------------------------------------------
+// AlertEngagementSummary
+// -----------------------------------------------------------------------------
+
+/// Aggregated, anonymized engagement counts per alert. Used exclusively for
+/// platform analytics dashboards. Contains no business identity.
+/// One record per alert (enforced via @unique on alert_id).
+model AlertEngagementSummary {
+  id                String   @id @default(uuid()) @db.Uuid
+  alert_id          String   @unique @db.Uuid
+  total_delivered   Int      @default(0)
+  total_opt_ins     Int      @default(0)
+  total_claims      Int      @default(0)
+  total_dismissals  Int      @default(0)
+  total_no_response Int      @default(0)
+  last_updated_at   DateTime @default(now()) @updatedAt
+
+  alert Alert @relation(fields: [alert_id], references: [id], onDelete: Cascade)
+
+  @@map("alert_engagement_summaries")
+}
+
+// -----------------------------------------------------------------------------
+// PriceIntelligenceSnapshot
+// -----------------------------------------------------------------------------
+
+/// Point-in-time record of market pricing for a product in a metro area.
+/// Feeds the AI agent's price discovery engine and populates price_warning alerts.
+/// Source may be programmatic (supplier API, RFQ response), scraped, or user-reported.
+model PriceIntelligenceSnapshot {
+  id             String          @id @default(uuid()) @db.Uuid
+  product_id     String          @db.Uuid
+  metro_area     String
+  observed_price Decimal         @db.Decimal(12, 4)
+  observed_at    DateTime
+  source_type    PriceSourceType
+  /// Null for user_reported and scrape sources.
+  supplier_id    String?         @db.Uuid
+  currency       String          @default("USD") @db.VarChar(3)
+
+  product  Product   @relation(fields: [product_id], references: [id], onDelete: Restrict)
+  supplier Supplier? @relation(fields: [supplier_id], references: [id], onDelete: SetNull)
+
+  @@index([product_id])
+  @@index([metro_area])
+  @@index([observed_at])
+  @@map("price_intelligence_snapshots")
+}
+
+// -----------------------------------------------------------------------------
+// Subscription
+// -----------------------------------------------------------------------------
+
+/// Full subscription history for a business. One active subscription per business
+/// at a time (application-layer enforcement).
+///
+/// Business.subscription_tier and Business.subscription_status are denormalized
+/// live-state fields for fast queries; this table holds complete history.
+/// On tier change, update Business fields AND insert a new Subscription record.
+model Subscription {
+  id                     String             @id @default(uuid()) @db.Uuid
+  business_id            String             @db.Uuid
+  /// Subscription tier at time of this record (0–3).
+  tier                   Int
+  status                 SubscriptionStatus @default(active)
+  billing_cycle          BillingCycle
+  /// Price actually paid at subscription time. Captures historical pricing.
+  price_paid             Decimal            @db.Decimal(10, 4)
+  currency               String             @default("USD") @db.VarChar(3)
+  started_at             DateTime
+  ends_at                DateTime?
+  cancelled_at           DateTime?
+  stripe_subscription_id String?
+
+  business Business @relation(fields: [business_id], references: [id], onDelete: Restrict)
+
+  @@map("subscriptions")
+}

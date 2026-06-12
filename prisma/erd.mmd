@@ -1,0 +1,325 @@
+---
+title: Boundless Supply — Entity Relationship Diagram
+---
+erDiagram
+
+  BusinessCategory {
+    uuid   id                 PK
+    string name               UK
+    string vertical
+    uuid   parent_category_id FK
+    bool   is_active
+  }
+
+  Business {
+    uuid     id                      PK
+    string   business_name
+    uuid     business_category_id    FK
+    string   industry_vertical
+    string   metro_area
+    geometry geo_coordinates         "INTERNAL ONLY"
+    string   address                 "ENCRYPTED"
+    int      subscription_tier
+    enum     subscription_status
+    datetime subscription_started_at
+    string   stripe_customer_id
+    datetime created_at
+    datetime updated_at
+    bool     is_active
+  }
+
+  EquivalentProductGroup {
+    uuid   id         PK
+    string group_name
+    string description
+    datetime created_at
+  }
+
+  Product {
+    uuid   id                          PK
+    string name
+    string category
+    string unit_of_measure
+    string brand
+    bool   is_commoditized
+    bool   requires_negotiation
+    uuid   equivalent_product_group_id FK
+    datetime created_at
+    datetime updated_at
+  }
+
+  Supplier {
+    uuid     id                   PK
+    string   company_name
+    string   contact_email
+    string[] coverage_metro_areas
+    string[] product_categories
+    bool     has_api_integration
+    decimal  commission_rate
+    bool     is_active
+  }
+
+  SupplierProductListing {
+    uuid     id                     PK
+    uuid     supplier_id            FK
+    uuid     product_id             FK
+    string   supplier_sku
+    decimal  base_price
+    int      minimum_order_quantity
+    int      lead_time_days
+    datetime last_price_updated_at
+    bool     is_active
+  }
+
+  VolumePriceTier {
+    uuid    id                          PK
+    uuid    supplier_product_listing_id FK
+    int     min_quantity
+    int     max_quantity                "null = no upper bound"
+    decimal price_per_unit
+  }
+
+  Project {
+    uuid     id                      PK
+    uuid     business_id             FK "INTERNAL ONLY"
+    uuid     product_id              FK
+    int      quantity_needed
+    decimal  target_price_per_unit
+    bool     auto_purchase_enabled
+    decimal  auto_purchase_threshold
+    enum     status
+    bool     is_persistent
+    enum     recurrence_schedule
+    datetime next_signal_at
+    datetime expires_at              "null for persistent"
+    uuid     cohort_id               FK
+    datetime created_at
+    datetime closed_at
+  }
+
+  Cohort {
+    uuid     id               PK
+    uuid     product_id       FK
+    string   metro_area
+    int      total_quantity
+    enum     status
+    datetime window_opens_at
+    datetime window_closes_at
+    datetime rfq_sent_at
+  }
+
+  CohortMembership {
+    uuid     id                    PK
+    uuid     cohort_id             FK
+    uuid     project_id            FK
+    int      quantity_contribution
+    datetime joined_at
+  }
+
+  RFQ {
+    uuid     id                    PK
+    uuid     cohort_id             FK
+    uuid     product_id            FK
+    int      aggregate_quantity
+    string   delivery_metro_area
+    enum     status
+    datetime sent_at
+    datetime expires_at
+  }
+
+  RFQSupplierTarget {
+    uuid     id              PK
+    uuid     rfq_id          FK
+    uuid     supplier_id     FK
+    datetime sent_at
+    enum     response_status
+    datetime responded_at
+  }
+
+  SupplierQuote {
+    uuid     id               PK
+    uuid     rfq_id           FK
+    uuid     supplier_id      FK
+    decimal  price_per_unit
+    decimal  total_price
+    int      quantity_offered
+    int      lead_time_days
+    datetime valid_until
+    datetime received_at
+  }
+
+  AgentActionLog {
+    uuid     id                PK
+    uuid     project_id        FK "nullable"
+    uuid     cohort_id         FK "nullable"
+    uuid     rfq_id            FK "nullable"
+    enum     action_type
+    json     input_data
+    json     output_data
+    decimal  confidence_score
+    enum     decision
+    string   decision_reason
+    decimal  threshold_applied
+    decimal  price_found
+    datetime created_at
+  }
+
+  EscalationEvent {
+    uuid     id                  PK
+    uuid     agent_action_log_id FK
+    uuid     project_id          FK
+    enum     escalation_type
+    string   escalation_reason
+    datetime notified_at
+    datetime resolved_at
+    enum     resolution
+  }
+
+  Order {
+    uuid     id                       PK
+    uuid     cohort_id                FK
+    uuid     supplier_id              FK
+    uuid     supplier_quote_id        FK
+    int      total_quantity
+    decimal  total_price
+    decimal  platform_transaction_fee
+    decimal  supplier_commission
+    enum     status
+    datetime placed_at
+    date     expected_delivery_at
+    datetime delivered_at
+  }
+
+  OrderLineItem {
+    uuid     id               PK
+    uuid     order_id         FK
+    uuid     project_id       FK
+    uuid     business_id      FK "INTERNAL ONLY"
+    uuid     product_id       FK
+    int      quantity
+    decimal  price_per_unit
+    decimal  subtotal
+    string   delivery_address "address snapshot"
+  }
+
+  Alert {
+    uuid     id                PK
+    enum     alert_type
+    uuid     product_id        FK "nullable"
+    string   product_category
+    string   metro_area
+    json     price_data
+    int      min_tier_required
+    bool     is_anonymous      "always true"
+    int      ttl_hours
+    datetime expires_at
+    bool     is_active
+    datetime created_at
+  }
+
+  AlertOriginAudit {
+    uuid     id                        PK
+    uuid     alert_id                  FK UK "RESTRICTED"
+    uuid     originated_by_business_id FK "admin only"
+    datetime created_at
+  }
+
+  AlertDelivery {
+    uuid     id           PK
+    uuid     alert_id     FK
+    uuid     business_id  FK
+    datetime delivered_at
+    enum     response
+    datetime responded_at
+  }
+
+  AlertEngagementSummary {
+    uuid     id                PK
+    uuid     alert_id          FK UK
+    int      total_delivered
+    int      total_opt_ins
+    int      total_claims
+    int      total_dismissals
+    int      total_no_response
+    datetime last_updated_at
+  }
+
+  PriceIntelligenceSnapshot {
+    uuid     id             PK
+    uuid     product_id     FK
+    string   metro_area
+    decimal  observed_price
+    datetime observed_at
+    enum     source_type
+    uuid     supplier_id    FK "nullable"
+  }
+
+  Subscription {
+    uuid     id                     PK
+    uuid     business_id            FK
+    int      tier
+    enum     status
+    enum     billing_cycle
+    decimal  price_paid
+    datetime started_at
+    datetime ends_at
+    string   stripe_subscription_id
+  }
+
+  %% ── Hierarchy ──────────────────────────────────────────
+  BusinessCategory ||--o{ BusinessCategory : "parent"
+  BusinessCategory ||--o{ Business          : "categorizes"
+
+  %% ── Business relationships ─────────────────────────────
+  Business ||--o{ Project              : "owns"
+  Business ||--o{ AlertDelivery        : "receives"
+  Business ||--o{ OrderLineItem        : "has"
+  Business ||--o{ Subscription         : "history"
+  Business ||--o| AlertOriginAudit     : "origin audit"
+
+  %% ── Product catalog ────────────────────────────────────
+  EquivalentProductGroup ||--o{ Product              : "groups"
+  Product                ||--o{ SupplierProductListing : "listed by"
+  Supplier               ||--o{ SupplierProductListing : "carries"
+  SupplierProductListing ||--o{ VolumePriceTier        : "tier breaks"
+
+  %% ── Demand aggregation ─────────────────────────────────
+  Product ||--o{ Project          : "demanded in"
+  Project ||--o{ CohortMembership : "joins"
+  Cohort  ||--o{ CohortMembership : "contains"
+  Cohort  ||--o{ Project          : "anchors (cohort_id)"
+  Product ||--o{ Cohort           : "aggregated by"
+
+  %% ── RFQ & quoting ──────────────────────────────────────
+  Cohort   ||--o{ RFQ               : "broadcasts"
+  Product  ||--o{ RFQ               : "requested in"
+  RFQ      ||--o{ RFQSupplierTarget : "targets"
+  Supplier ||--o{ RFQSupplierTarget : "receives"
+  RFQ      ||--o{ SupplierQuote     : "receives"
+  Supplier ||--o{ SupplierQuote     : "submits"
+
+  %% ── Ordering ───────────────────────────────────────────
+  Cohort        ||--o{ Order        : "produces"
+  Supplier      ||--o{ Order        : "fulfills"
+  SupplierQuote ||--o{ Order        : "accepted as"
+  Order         ||--o{ OrderLineItem : "split into"
+  Project       ||--o{ OrderLineItem : "fulfilled by"
+  Product       ||--o{ OrderLineItem : "in"
+
+  %% ── AI agent layer ─────────────────────────────────────
+  Project        ||--o{ AgentActionLog  : "logged for"
+  Cohort         ||--o{ AgentActionLog  : "logged for"
+  RFQ            ||--o{ AgentActionLog  : "logged for"
+  AgentActionLog ||--o{ EscalationEvent : "triggers"
+  Project        ||--o{ EscalationEvent : "escalated from"
+
+  %% ── Alert system ───────────────────────────────────────
+  Product                ||--o{ Alert                 : "referenced in"
+  Alert                  ||--o{ AlertDelivery          : "delivered via"
+  Alert                  ||--o| AlertEngagementSummary : "tracked by"
+  Alert                  ||--o| AlertOriginAudit       : "audited by"
+  AlertDelivery          }o--|| Business               : "to"
+
+  %% ── Price intelligence ─────────────────────────────────
+  Product  ||--o{ PriceIntelligenceSnapshot : "observed for"
+  Supplier ||--o{ PriceIntelligenceSnapshot : "sourced from"

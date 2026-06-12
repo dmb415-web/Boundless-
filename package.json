@@ -1,0 +1,21 @@
+{
+  "name": "boundless-supply",
+  "version": "0.1.0",
+  "description": "Boundless Supply — B2B group purchasing platform schema",
+  "private": true,
+  "scripts": {
+    "db:generate": "prisma generate",
+    "db:push": "prisma db push",
+    "db:migrate": "prisma migrate dev",
+    "db:studio": "prisma studio"
+  },
+  "dependencies": {
+    "@prisma/client": "^5.14.0"
+  },
+  "devDependencies": {
+    "prisma": "^5.14.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
